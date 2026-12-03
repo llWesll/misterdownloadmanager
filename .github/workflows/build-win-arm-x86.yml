@@ -1,0 +1,89 @@
+# Coloque este arquivo em .github/workflows/build-win-arm-x86.yml
+# Depois: Actions -> "Build Windows ARM64 + x86" -> Run workflow.
+# Gera os zips portable/instalador para Windows ARM64 (nativo) e x86 (32 bits, roda no Win10 ARM64 por emulacao).
+name: Build Windows ARM64 + x86
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows-${{ matrix.arch }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - arch: x86
+            runner: windows-latest
+            target: i686-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: rustup (ARM64)
+        if: runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          if (Get-Command rustup -ErrorAction SilentlyContinue) { exit 0 }
+          $url = "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe"
+          $exe = "$env:RUNNER_TEMP\rustup-init.exe"
+          Invoke-WebRequest $url -OutFile $exe
+          & $exe -y --default-toolchain none --profile minimal
+          if ($LASTEXITCODE) { throw "rustup-init failed" }
+          "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: lean-${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lean-${{ matrix.target }}-cargo-
+
+      - name: NASM (x86)
+        if: runner.arch != 'ARM64'
+        uses: ./.github/actions/nasm
+
+      - name: LLVM (ARM64)
+        if: runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            choco install llvm --no-progress -y
+          }
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build (sem testes)
+        shell: pwsh
+        run: ./tools/installer/build.ps1 -Arch ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: target/dist/*
